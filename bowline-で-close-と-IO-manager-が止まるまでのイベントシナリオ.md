@@ -1,4 +1,6 @@
-2026-10-17。bowline で、Do53Stub の権威への close が長時間止まる問題と、それに続いて IO manager が止まる問題を、スレッドごとに、起きる順に説明します。各段階の証拠と、bowline のコードの経路も示します。設計の議論は、別のメモにまとめています（Wiki には未掲載）。GHC の既知の issue（#21969 など）との関係は、[上流（GHC）の issue との関係](#上流ghcの-issue-との関係)にまとめています。
+2026-10-17 作成、2026-10-21 更新。bowline で、Do53Stub の権威への close が長時間止まる問題を、スレッドごとに、起きる順に説明します。各段階の証拠と、bowline のコードの経路も示します。設計の議論は、別のメモにまとめています（Wiki には未掲載）。GHC の既知の issue（#21969 など）との関係は、[上流（GHC）の issue との関係](#上流ghcの-issue-との関係)にまとめています。
+
+**主な証拠は run9-a1（2026-10-20）です。** shim を入れていない、調査時のままの bowline（86dc7613）で、monitor の `wstats` に close の停止が表示され続ける形の停止を、`wstats`、イベントログ、core の 3 つで、同じ時点について記録しました。run5〜run7 の証拠は、細部（fd 番号ごとの操作、表が汚れる瞬間）を補うものとして残しています。
 
 > この資料の証拠（イベントログ、core、fd の操作の記録など）は、手元に保存しています。本文の `run5/`、`run6/`、`run7-a2/` で始まるファイル名は、その保存場所です。必要なら別途お送りします。
 >
@@ -6,10 +8,11 @@
 
 ## 概要
 
-1. **表が汚れる**：閉じられた直後の fd 番号に、別のスレッドが I/O の待ちを登録しようとして失敗し、待ちの表に、その番号の登録だけが残る。
+1. **表が汚れる**：閉じられた直後の fd 番号に、別のスレッド（生き残った DoT の reader）が I/O の待ちを登録しようとして失敗し、待ちの表に、その番号の登録だけが残る。
 2. **MVar が失われる**：その番号を再利用したソケットを close すると、`closeFdWith` が表の MVar を取ったまま、返さずに抜ける。
-3. **close が止まる**：同じ bucket の fd を close するスレッドが、失われた MVar を永久に待つ。
-4. **IO manager が止まる**：IO manager のスレッドが、失われた MVar を永久に待つ。その manager に待ちを登録しているスレッドは、すべて起こされなくなる。
+3. **close が止まり、worker も止まる**：同じ bucket の fd を close するスレッド（Do53Stub）が、失われた MVar を永久に待つ。その終わりを待つ q1 と worker も、外からの例外を受けない待ちに入り、止まる。worker が止まると、monitor の `wstats` に、close の停止が表示され続ける（run9-a1 の形）。
+   - 止まる順序によっては、worker は先に抜け、`wstats` には何も表示されない。close で止まったスレッドとその親は、表示されないまま残る（run7-a2、run5 の形。[補足](#補足monitor-に停止が見えない順序run7-a2run5)）。
+4. **IO manager が止まる**（同時に開いている fd が多いときの展開）：IO manager のスレッドが、失われた MVar を永久に待つ。その manager に待ちを登録しているスレッドは、すべて起こされなくなる（run7-a2）。run9-a1 では起きていない。
 
 ---
 
@@ -121,6 +124,8 @@ bw.tls-srv.nn                     [bowline] bowline.hs:163 の TAsync の木の�
 |---|---|---|---|
 | A | `bw.tls-reader` | [bowline] [`TLS.hs:71`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/TLS.hs#L71)（`TStat.forkIO`） | [bowline] [`TLS.hs:90-96`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/TLS.hs#L90-L96) → [lib] http2-tls → tls → recv → network `recvBuf` → GHC `threadWaitRead` |
 | B | `TCP timeout server` | [lib] network-run [`Core.hs:300`](https://hackage.haskell.org/package/network-run-0.6.0/docs/src/Network.Run.Core.html)（`forkFinally`）。bowline からは [`TLS.hs:51`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/TLS.hs#L51) の `H2.runTLSWithSocket` 経由 | [lib] time-manager → http2-tls → [bowline] `go`（[`TLS.hs:64-88`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/TLS.hs#L64-L88)）→ [lib] network-run の後始末 → network `gracefulClose` / `close` → GHC `closeFdWith` |
+| W | `bw.worker  NN` | [bowline] [`Pipeline.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/Pipeline.hs) の worker（TAsync の木） | [bowline] [`Norec.hs:41`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L41) `norec` → [`SteppedWait.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs)（q1、q2 を作り、終わり際に残りを `killThread`。[`SteppedWait.hs:238-239`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs#L238-L239)） |
+| Q | `"<名前>" <型>: [(<アドレス>,53),…].q1`（q2 も同じ） | [bowline] [`SteppedWait.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs) の `doFork`（`TStat.forkIO`。W の木の外） | [bowline] [`Norec.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs) `norec_` → [bowline の dnsext-do53] [`Resolve.hs:70`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-do53/DNS/Do53/Resolve.hs#L70) `raceAnyL`（[`Resolve.hs:125`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-do53/DNS/Do53/Resolve.hs#L125)。[`ThreadAsync.hs:39`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-utils/DNS/ThreadAsync.hs#L39) の `withAsyncs` = async の `withAsync`） |
 | D、E | `"<名前>" <型>: [(<アドレス>,53)].q1: <tid>.do53-res: <アドレス>` | [bowline] Norec（[`Norec.hs:44`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L44)）が q1/q2 のスレッドを作り、その下で [bowline の dnsext-do53] [`Resolve.hs:70`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-do53/DNS/Do53/Resolve.hs#L70) の `raceAnyL` が、権威のアドレスごとに `do53-res` のスレッドを作る | [bowline] [`Do53Stub.hs:118`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Do53Stub.hs#L118) `bracket open close_` → `:171` `close_` → [bowline] [`SocketClose.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SocketClose.hs) `withClose`（network の `invalidateSocket` を使う）→ GHC `closeFdWith` |
 | F、G（例） | `bw.udp-recv` | [bowline] [`UDP.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/UDP.hs)（TAsync） | [bowline] [`UDP.hs:61`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Server/UDP.hs#L61) `NSB.recvMsg` → [lib] network → GHC `threadWaitRead` |
 | F、G（例） | `bw.h2-srv.nn`、`bw.tls-srv.nn` | [bowline] TAsync の木 | [lib] network-run の accept ループ → network `accept` → GHC `threadWaitRead` |
@@ -131,7 +136,18 @@ bw.tls-srv.nn                     [bowline] bowline.hs:163 の TAsync の木の�
 
 - 表を汚すのは A（bowline が作り、ライブラリ経由で network を呼ぶ）です。
 - 表に触って MVar を失うのは D（bowline の Do53Stub）、または B（ライブラリの後始末）です。run5 では D、run6 の fd 53 では次の接続の B でした。
-- 止まるのは、E（bowline の Do53Stub、B など）と IO manager（GHC）です。
+- 止まるのは、E（bowline の Do53Stub、B など）、E の終わりを待つ Q と W、そして IO manager（GHC）です。
+
+### 0.5 monitor の `wstats` に表示される仕組み
+
+`wstats` は、worker ごとの観測点（`WorkerStatOP`）と、その worker の「タスク」の観測点（`BlockingStatOP`）を表示します（[`WorkerStats.hs`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-utils/DNS/WorkerStats.hs)）。
+
+- W は、問い合わせを始めると、Q を作るたびに Q の観測点をタスクに足します（[`SteppedWait.hs:220`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs#L220)）。Q は、権威のアドレスごとに E の観測点を足します（[`Norec.hs:63`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L63)）。E は、そこに `udp-rslv.recv`、`udp-rslv.close`、`udp-rslv.c_close` などを書きます。
+- 終わったスレッドの観測点も、最後の状態（`unblocked`）のまま残ります。
+- タスクを消すのは、W が Norec を抜けるときの `bracket_ setThId closeTasks body` の `clearTasks` だけです（[`Norec.hs:41`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L41)、[`Norec.hs:48`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L48)）。
+- タスクを表示するのは、W が動いているか、何かで止まっているときだけです。次の要求を待っている W は、「waiting dequeues: N workers」と数が出るだけです（[`WorkerStats.hs:30`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-utils/DNS/WorkerStats.hs#L30)、[`WorkerStats.hs:35`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-utils/DNS/WorkerStats.hs#L35)、[`WorkerStats.hs:47`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-utils/DNS/WorkerStats.hs#L47)）。
+
+つまり、**E の close の停止が `wstats` に出続けるのは、W が Norec から抜けられずにいる間だけ**です。W が先に抜けると、E が止まっていても、`wstats` には何も出ません。
 
 ---
 
@@ -188,6 +204,8 @@ run7-a2（shim なし。`run7-a2/ev-survivor-266472.txt`）：
 14:19:08.109439  A           stop: finished ← 手順 10〜11（EBADF で終わる）
 ```
 
+run9-a1（shim なし）でも、イベントログ全体を走査すると、DoT の reader が接続スレッドより後まで生き残った例が 17 件あり、どれも接続スレッドの `blocked on throwTo` の後でした（`run9-a1/evscan.txt`）。stderr には、表の汚れ（`modifyFdOnce` の EBADF）が 1 件ありました。shim がないので、どの生き残りが、どの番号を汚したかまでは特定できません。
+
 run6 の fd 53（shim あり）では、同じ並びに加えて、fd の操作も記録されています（`run6/fdtrace.log`）。
 
 ```
@@ -235,52 +253,148 @@ run5 の fd 106（shim と strace の両方で記録。`run5/fdtrace.log`、`run
 
 汚れた manager（epfd=16）と、`DEL` に失敗した manager が一致しています。D（Do53Stub の UDP）は、接続を拒否されるポートへの問い合わせで、一度も待ちを登録していません。
 
+run9-a1（shim なし）では、MVar を失った close そのものは記録していません。結果だけが core に残っています。4 つの表すべてで、bucket 16 の MVar が空でした（[付録 C.0](#c0-run9-a1worker-も止まる形の停止shim-なし)）。
+
 ---
 
-## シナリオ 3：失われた MVar に触って close が止まる
+## シナリオ 3：close が止まり、worker も止まる（主な証拠：run9-a1）
 
 ### 登場するスレッド
 
 | | スレッド | bowline での正体 |
 |---|---|---|
-| E | 同じ bucket の fd を close するスレッド | 例：Do53Stub の worker の孫。fd 番号 M が、M mod 32 = N mod 32 |
+| W | worker | `bw.worker  NN`。Norec（[`Norec.hs:41`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Norec.hs#L41)）→ `steppedWait` で Q を作る。0.5 秒ごとに次の Q（q2）を作り、答えが出たら、終わり際の処理で残りの Q を `killThread` する（[`SteppedWait.hs:235`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs#L235)、[`SteppedWait.hs:238-239`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/SteppedWait.hs#L238-L239)） |
+| Q | q1（q2） | `"<名前>" <型>: [(<アドレス>,53),…].q1`。`raceAnyL`（[`Resolve.hs:70`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-do53/DNS/Do53/Resolve.hs#L70)、[`Resolve.hs:125`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-do53/DNS/Do53/Resolve.hs#L125)）で、権威のアドレスごとに子（E′、E）を作る。最初の答えを取ったら、後始末で残りの子を async の `uninterruptibleCancel` で取り消し、**その終わりを待つ**。この待ちの間、Q は外からの例外を受けない |
+| E′ | Q の子 | `do53-res`。先に答えを受け取る |
+| E | Q の子 | `do53-res`。Do53Stub（[`Do53Stub.hs:118`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Do53Stub.hs#L118) `bracket open close_`）。fd 番号 M が、M mod 32 = B |
 
 ### イベントの順序
 
 | # | スレッド | すること | 状態 |
 |---|---|---|---|
-| 1 | （シナリオ 2 の結果） | | 4 つの manager の bucket B（= N mod 32）の MVar が空 |
-| 2 | E | 問い合わせを終え、`close`（[`Do53Stub.hs:171`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Do53Stub.hs#L171)、wstats の観測点 `udp-rslv.close`）→ `closeFdWith` | |
-| 3 | E | `uninterruptibleMask_` の中で、manager 0 の bucket B の MVar を取ろうとする（[`Thread.hs:136`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/GHC/Event/Thread.hs#L136)） | **MVar は空。誰も返さないので、永久に待つ** |
-| 4 | Norec のタイムアウト | E に `Timeout` の例外を投げる（`throwTo`） | E は `uninterruptibleMask_` の中なので、**例外は届かない**。投げた側も、届くまで待ち続ける |
+| 1 | （シナリオ 2 の結果） | | 4 つの manager の bucket B の MVar が空 |
+| 2 | Q | 2 つの子 E′ と E を作る。どちらも問い合わせを送り、応答を待つ | |
+| 3 | E′ | 答えを受け取り、自分のソケット（bucket は B 以外）を閉じて終わる | |
+| 4 | Q | 最初の答えを取ったので、後始末で E を `uninterruptibleCancel`。E に例外を投げ、E の終わりを待つ | **Q は外からの例外を受けない** |
+| 5 | E | 応答を待っていたので（中断可能）、例外を受ける。`bracket` の後始末で `close`（[`Do53Stub.hs:171`](https://github.com/khibino/dnsext/blob/86dc7613dcb189d18025b811a4c02477aaf6bba6/dnsext-iterative/DNS/Iterative/Query/Do53Stub.hs#L171)、wstats の観測点 `udp-rslv.close`）→ `closeFdWith` | |
+| 6 | E | `uninterruptibleMask_` の中で、bucket B の MVar を取ろうとする（[`Thread.hs:136-137`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/GHC/Event/Thread.hs#L136-L137)） | **MVar は空。永久に待つ**。`udp-rslv.c_close` には達しない |
+| 7 | Q | E の終わりを待ち続ける | **永久に待つ** |
+| 8 | W | Q が 0.5 秒で終わらないので、次の Q（q2）を作る。q2 の答えが出る | |
+| 9 | W | 終わり際の処理で、Q を `killThread`。Q は外からの例外を受けないので、届かない | **W も永久に待つ** |
+| 10 | W | Norec から抜けられないので、`clearTasks` が呼ばれない | **monitor の `wstats` に、W、Q、E の行が表示され続ける**（0.5） |
 
 ポイント：
 
-- E は終了していません。**ブロックしたまま（`BlockedOnMVar`）**残ります。CPU は使いません。c_close の観測点（`udp-rslv.c_close`）に達する前の位置で止まります。
+- E、Q、W は終了していません。**ブロックしたまま**残ります。CPU は使いません。
 - fd M は閉じられずに残ります。
 - **close が止まるのは、fd 番号の bucket が B のときだけ**です。番号がおおむね均等に散らばっていれば、close 1 回あたり約 1/32 の確率で止まります。
+- 手順 4〜5 で E を close に向かわせるものは、Q の取り消しに限りません。E 自身の応答のタイムアウト（Do53Stub の `timeout`）や、応答を正常に受け取った後の close でも、E は手順 6 で止まります。
+- 止まった W の分だけ、使える worker が減ります。ほかの worker は動き続けるので、問い合わせの解決は続きます。
 
 同じ bucket の fd で**受信を待つ**スレッドは、どうなるか：
 
 - 待ちの登録（0.2 の待ちの登録の①）でも、bucket B の MVar を取ろうとして待ちます（[`Manager.hs:323`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/GHC/Event/Manager.hs#L323) の `withMVar` → [`MVar.hs:193`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/Control/Concurrent/MVar.hs#L193) の `takeMVar`）。
-- ただし、こちらは中断可能な待ちなので、Norec のタイムアウトで抜けます。そのため、「recv の停止」としては見えません。
+- ただし、こちらは中断可能な待ちなので、取り消しやタイムアウトの例外で抜けます。そのため、「recv の停止」としては見えません。
   - 登録の全体は `threadWait` の `mask_`（[`Thread.hs:158`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/GHC/Event/Thread.hs#L158)）、`withMVar` の `mask`（[`MVar.hs:192`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/Control/Concurrent/MVar.hs#L192)）の中にあります。どちらも中断可能な mask です。
-  - 中断可能な mask の中でも、**ブロックする `takeMVar` は、例外を受け取れる「中断可能な操作」**です。そのため、空の MVar で待っている間に `Timeout` が届くと、そこで抜けます。MVar はまだ取っていないので、返す必要もありません。
+  - 中断可能な mask の中でも、**ブロックする `takeMVar` は、例外を受け取れる「中断可能な操作」**です。そのため、空の MVar で待っている間に例外が届くと、そこで抜けます。MVar はまだ取っていないので、返す必要もありません。
   - close の①（[`Thread.hs:136`](https://github.com/ghc/ghc/blob/ghc-9.6.7-release/libraries/base/GHC/Event/Thread.hs#L136)）は `uninterruptibleMask_` なので、同じ `takeMVar` でも例外を受け取りません。違いは、この mask の種類だけです。
-- 抜けた後、bracket の後始末で close（手順 2）に進み、そこで止まります。
+- 抜けた後、bracket の後始末で close（手順 5）に進み、そこで止まります。
 
 観測された「close の停止は多数、recv の停止は無し」は、この違いによるものです。
 
-### 実際の記録
+### 実際の記録（run9-a1、shim なし、2026-10-20）
 
-- run7-a2（shim なし）の core（`run7-a2/core-analysis/tsos.txt`）：Do53Stub の孫 287629 が、`udpTcpResolver1` → bracket の後始末 → 二重の mask の中の `takeMVar` で止まっています。
-- run7-a2 のヒープ（`run7-a2/core-analysis/buckets.txt`）：4 つの manager の表すべてで、**空の MVar は bucket 7 だけ**でした。孫 287629 は、表 0 の bucket 7 の MVar を待っています。
-- run7-a2 で開いたまま残った fd は、39、71、103、135 で、**すべて bucket 7**です（`fd-141948.txt`）。止まった close と、MVar を失った close の fd が残ったものです。
-- run5 の core：`System.Timeout` のスレッドが、止まった孫に `Timeout` を投げようとして `BlockedOnMsgThrowTo` のまま（手順 4。`run5/core-analysis/`）。
+負荷を軽くして（DoT のタイマーの競合 12 本、UDP 4 本、DoH 2 本）、開始から約 12 分で、この形になりました。
+
+**イベントログ**（`python3 -I evshow.py run9-stuck`）：
+
+| 時刻（10:43） | スレッド | 出来事 | 手順 |
+|---|---|---|---|
+| 56.745632 | Q（54538） | 動き出し、子 E′（54539、172.64.33.208）と E（54540、173.245.59.208）を作る | 2 |
+| 56.746065 / 56.746390 | E′ / E | 応答を待つ（blocked on MVar） | 2 |
+| 56.753003 | E′ | 答えを受け取り、ソケット（fd 79、bucket 15）を閉じて終わる | 3 |
+| 56.753017 | Q | E を取り消す（blocked on throwTo） | 4 |
+| 56.753036 | E | 例外を受けて起きる | 5 |
+| 56.753043 | E | `closeFdWith` で、bucket 16 の MVar を待つ（blocked on MVar）。**以後動かない** | 6 |
+| 56.753054 | Q | E の終わりを待つ（blocked in STM）。**以後動かない** | 7 |
+| 57.245940〜57.253975 | W（114）、q2（54768） | W が q2 を作り、q2 が答えて終わる | 8 |
+| 57.254017 | W | Q を `killThread`（blocked on throwTo）。**以後動かない** | 9 |
+
+**core**（gcore、10:46:00。`python3 -I coreshow.py run9`）：
+
+| スレッド | 状態 |
+|---|---|
+| W（tid 114、`bw.worker  75`） | `BlockedOnMsgThrowTo`。`MessageThrowTo` の相手は Q（54538）。スタックは `steppedWaitLoop` → `killThread` |
+| Q（54538） | `BlockedOnSTM`。async の `uninterruptibleCancel` の中の、E の終わりの待ち（`raceAny` の後始末） |
+| E（54540） | `BlockedOnMVar`。`bracket` の後始末 → `closeFdWith` の `takeMVar`。待っている MVar は、表 0 の bucket 16 |
+
+ヒープの EventManager の表は、**4 つすべてで、空の MVar が bucket 16 だけ**でした。E の fd 80 は、80 mod 32 = 16 です（[付録 C.0](#c0-run9-a1worker-も止まる形の停止shim-なし)）。
+
+**monitor**（`run9-a1/w-104559.txt`。`snap/` に 10 秒ごとの記録）：
+
+```
+workers: 75:  123.0s:  blocking: tid 114: UDP: "8501accf.example.org." HTTPS IN: killThread: stepped-wait: ThreadId 114 (bw.worker  75) -> ThreadId 54538 (… .q1)
+workers:        123.5s:  blocking: tid 54538: I/O: "8501accf.example.org." A: [(172.64.33.208,53),(173.245.59.208,53)].q1
+workers:        123.5s: unblocked: tid 54539: I/O: udp-rslv.close.<socket: 79>, bn: 15: 172.64.33.208#53/UDP
+workers:        123.5s: unblocked: tid 54539: I/O: udp-rslv.c_close.fd: 79, bn: 15: 172.64.33.208#53/UDP
+workers:        123.5s:  blocking: tid 54540: I/O: udp-rslv.close.<socket: 80>, bn: 16: 173.245.59.208#53/UDP
+workers:        123.0s: unblocked: tid 54768: I/O: "8501accf.example.org." A: [(172.64.33.208,53),(173.245.59.208,53)].q2
+  …（q2 の子 2 つも、close と c_close を終えた unblocked）
+```
+
+- E の `udp-rslv.close` の `blocking` は、10 秒ごとの記録で 6.2 秒（10:44:02）から 122.8 秒（10:45:59）まで増え続け、core の後も 125.2 秒で残っていました。`c_close` の行は出ません。
+- q2 とその子の行が `unblocked` のまま残っているのは、q2 は終わっているが、W が Norec から抜けられないので、タスクが消されないためです（0.5）。
+- この間、ほかの worker は動き、IO manager も止まっていません（`summary.txt` の `iomgr-blocked=none`）。
+
+### 補足：monitor に停止が見えない順序（run7-a2、run5）
+
+同じ「E の close が止まる」でも、W と Q のどちらが先に動くかで、W が止まるかどうかと、monitor の見え方が変わります。**どちらの順序でも、close で止まったスレッドは回復しません。** 違うのは、`wstats` に表示されるかどうかだけです。
+
+| | 手順 4 で Q を動かすもの | その後 | monitor の `wstats` |
+|---|---|---|---|
+| run9-a1 | E′ の答え。Q は通常の終わり方で E を取り消し、外からの例外を受けない待ちに入る | 後から来た W の `killThread` が Q に届かず、W も止まる | W、Q、E の行が残る |
+| run7-a2、run5 | W の `killThread`。Q はまだ中断可能な待ち（`raceAnyL` の STM の待ち）にいる | `killThread` はすぐ届き、W は Norec を抜けて `clearTasks` する。Q は、例外の後始末で E を取り消し、E がそこで close に入って止まる | **何も出ない**。W は次の要求を待つ（「waiting dequeues」に数えられるだけ） |
+
+run7-a2 では、問い合わせ先が `127.0.0.1:5302`（応答するサーバがない）と `127.0.0.1:5300` でした。片方はすぐ失敗し、もう片方は応答が遅かったので、Q が答えを取る前に、W の `killThread` が届きました。
+
+run7-a2 のイベントログ（`python3 -I evshow.py run7-hidden`）：
+
+| 時刻（14:19） | スレッド | 出来事 |
+|---|---|---|
+| 07.224061 | W（tid 75） | Q（287627）を作る。Q は子 287628（:5302）と 287629（:5300）を作る（子はアドレスの並びの順に作られる） |
+| 07.224411 | 287628 | すぐ失敗して終わる |
+| 08.225299 | W | 終わり際の処理で Q を `killThread`（blocked on throwTo） |
+| 08.225306 | Q | 例外を受けて起き、後始末で 287629 を取り消す（blocked on throwTo） |
+| 08.225336 | 287629 | 例外を受け、`closeFdWith` で bucket 7 の MVar を待つ。**以後動かない** |
+| 08.225351 | W | `killThread` が終わり、先に進む。**W は止まらない** |
+| 08.225366 | Q | 287629 の終わりを待つ（blocked in STM）。**以後動かない** |
+
+#### 止まり続けるスレッド
+
+W は止まりませんが、次のスレッドが、終了しないまま残り続けます。どれも CPU は使いません。
+
+| run | スレッド | core での状態 | 止まっている場所 | 外から止められるか | 見える場所 |
+|---|---|---|---|---|---|
+| run7-a2 | E（287629、`….q1: 287627.do53-res: 127.0.0.1`） | `BlockedOnMVar` | `bracket` の後始末 → `closeFdWith` の `takeMVar`（bucket 7）。`c_close` の手前 | いいえ（`uninterruptibleMask_` の中） | `tstats`：`…q1: 287627.do53-res: 127.0.0.1: 287629: ThreadBlocked BlockedOnMVar` |
+| run7-a2 | Q（287627、`….q1`） | `BlockedOnSTM` | `raceAny` の後始末の async の `uninterruptibleCancel` で、E の終わりを待つ | いいえ（uninterruptible な mask の中） | `tstats`：`…q1: 287627: ThreadBlocked BlockedOnSTM` |
+| run5 | q1（1314072、`"04985769.office.com." TXT: [(13.107.236.5,53)].q1`） | `BlockedOnMVar` | 権威のアドレスが 1 つなので子を作らず、q1 自身が Do53Stub を実行していた。`tryDNS` → `bracket` の後始末 → `closeFdWith` の `takeMVar` | いいえ | `tstats`：`…q1: 1314072: ThreadBlocked BlockedOnMVar` |
+| run5 | Do53Stub の `timeout` のスレッド（1314780、ラベルなし） | `BlockedOnMsgThrowTo` | q1 に `Timeout` を投げようとして、届かないまま待つ（[付録 C.4](#c4-timeout-が-close-の停止から抜けられないrun5shim-ありシナリオ-3-の補足)） | 投げる側なので、投げる相手が止まっている限り終わらない | ラベルがないので `tstats` には出ない。core でだけ見える |
+
+- 止まったスレッドが持つ fd も、閉じられずに残ります（run7-a2 で開いたまま残った bucket 7 の fd：39、71、103、135。`fd-141948.txt`）。
+- `tstats` には止まってからの時間が出ないので、同じ tid が何回取っても `BlockedOnMVar` / `BlockedOnSTM` のまま残っているかで判断します。
+- W は止まらないので、使える worker は減りません。止まったスレッドと fd が、表示されないまま溜まっていきます。
+
+この run の記録との対応：
+
+- run7-a2 の core（`run7-a2/core-analysis/tsos.txt`）：`BlockedOnMsgThrowTo` のスレッドは 1 本もなく、W が止まっていないことと合います。
+- run7-a2 の monitor（`run7-a2/w-141948.txt`）：「workers: waiting dequeues: 128 workers」だけで、`blocking` の行はありませんでした。見張りの `long-close`（2 秒以上の close の `blocking`）も、最後まで 0 でした。
+- run5 の monitor（`run5/w-stuck.txt`）：同じく `blocking` の行はありませんでした。run5 にはイベントログがないので、順序は直接は見ていません。W が止まっていない（`BlockedOnMsgThrowTo` は `timeout` のスレッドの 1 本だけ）ことから、run7-a2 と同じ順序だったと考えています。
 
 ---
 
-## シナリオ 4：IO manager が止まる
+## シナリオ 4：IO manager が止まる（主な証拠：run7-a2）
+
+**同時に開いている fd が多いときの展開です。** run9-a1 では起きていません。IO manager が止まるのは、MVar が失われた時点で、bucket B に待ちを登録済みの fd があり、その fd にイベントが来たときだけです。run7-a2 は、DoT の接続を数十本保つ重い負荷だったので、ほぼ必ず該当する fd があり、最初の close の停止から約 0.2 秒で IO manager が止まりました。
 
 ### 「止まる」の意味
 
@@ -374,7 +488,7 @@ monitor：
 |---|---|
 | シナリオ 1：表が汚れる | #21969 の本文。登録で `modifyFdOnce` が EBADF の例外を出し、表に登録が残る。再現プログラムの出力 `modifyFdOnce: invalid argument (Bad file descriptor)` は、bowline の stderr の文字列と同じ。!10643 で修正（9.14.1 以降） |
 | シナリオ 2：MVar が失われる | #21969 の本文。再利用された番号の close で `epollControl: does not exist`（ENOENT）が出て、`putMVar` が飛ばされる |
-| シナリオ 3：close が止まる | #21969 の本文には明記がない（「lock up する」とだけある）。!16703 の説明に明記されている：後の `closeFdWith` が `uninterruptibleMask_` の中の `takeMVar` で止まり、`killThread` にも `timeout` にも反応しなくなる |
+| シナリオ 3：close が止まり、worker も止まる | #21969 の本文には明記がない（「lock up する」とだけある）。!16703 の説明に明記されている：後の `closeFdWith` が `uninterruptibleMask_` の中の `takeMVar` で止まり、`killThread` にも `timeout` にも反応しなくなる |
 | シナリオ 4：IO manager が止まる | 明記なし。!16703 の 4 点目（`selectCallbacks` の例外で、その cap の EventManager が終了する）は、別の形。今回は、`onFdEvent` の `takeMVar` でブロックしたまま残る形だった |
 | 起点：生き残った reader が、閉じた fd 番号を使う | #27801 で dcoutts が指摘した、network の `invalidateSocket` と `withFdSocket` の競合（close の前に番号を読み、close の後で使う）。CLC #449 は network 3.2.9.0 をこの例に挙げ、「再利用されたソケットへの誤った読み書き」が起きうると書いている。付録 C.5 の混線（netlink のソケットを読んだ件）は、その実際の観測例 |
 
@@ -422,12 +536,15 @@ run7-a2（shim なし）では、イベントログ全体を走査し、DoT の 
 |---|---|---|
 | run5 | shim + strace | `fdtrace.log`、`strace.log`（fd 106 のシナリオ 1〜2）、`core.753419`、`core-analysis/` |
 | run6 | shim + eventlog | `fdtrace.log`、`ev-fd53-taint.txt`、`ev-fd39.txt`、`ANALYSIS*.md`、`bowline.err` |
-| run7-a2 | **shim なし**、eventlog のみ | `bowline.eventlog`、`evscan.txt`、`ev-survivor-266472.txt`、`core.922731`、`core-analysis/`（`tsos.txt`、`buckets.txt`、`tsocap.txt`）、`fd-141948.txt`、`ss-141948.txt`、`ANALYSIS.md` |
+| **run9-a1** | **shim なし**、eventlog のみ。軽い負荷。**worker も止まり、monitor に残る形**（主な証拠） | `ANALYSIS.md`、`w-104559.txt`、`w-after-core.txt`、`snap/`（10 秒ごとの `wstats` / `tstats`）、`bowline.eventlog`、`evscan.txt`、`core.3645522`、`core-analysis/`（`tsos.txt`、`buckets.txt`）、`summary.txt`、`bowline.err` |
+| run7-a2 | **shim なし**、eventlog のみ。重い負荷。IO manager が止まる展開 | `bowline.eventlog`、`evscan.txt`、`ev-survivor-266472.txt`、`core.922731`、`core-analysis/`（`tsos.txt`、`buckets.txt`、`tsocap.txt`）、`fd-141948.txt`、`ss-141948.txt`、`ANALYSIS.md` |
 
 本文で引用したイベントログと shim の記録は、`evshow.py` で場面ごとに再表示できる（`fdtrace` のディレクトリで実行）。
 
 | 場面 | 内容 |
 |---|---|
+| `run9-stuck` | run9-a1（shim なし）：Q の取り消し → E の close が止まる → W の `killThread` が届かない（シナリオ 3） |
+| `run7-hidden` | run7-a2（shim なし）：W の `killThread` が先に届き、W は止まらない（シナリオ 3 の補足） |
 | `survivor-266472` | run7-a2（shim なし）：reader の生き残りと、閉じた番号への登録（シナリオ 1、付録 A） |
 | `fd53-kill-abort` | run6 の fd 53：2 つのタイマーの同時満了と、killThread の打ち切り（付録 A） |
 | `fd53-close-race` | run6 の fd 53：B の close と、A の閉じた番号への登録（シナリオ 1 の手順 4〜11） |
@@ -440,6 +557,7 @@ python3 -I evshow.py list                 # 場面の一覧
 python3 -I evshow.py survivor-266472      # 1 つの場面
 python3 -I evshow.py all                  # すべて
 python3 -I evshow.py custom run7-a2 14:19:08.109000 14:19:08.109500 266471 266472   # 任意の時間帯とスレッド
+EVDAY=2026-10-20 python3 -I evshow.py custom run9-a1 10:43:56.745 10:43:56.754 54538 54540   # 別の日の run
 ```
 
 道具：`evtrace.py`（指定スレッドの時系列）、`evall.py`（短い時間帯の全スレッド）、`evscan.py`（生き残りと止まったスレッドの走査）、`core-analysis/tsodump.py`、`buckets.py`、`tsocap.py`（core の解析）。
@@ -448,9 +566,30 @@ python3 -I evshow.py custom run7-a2 14:19:08.109000 14:19:08.109500 266471 26647
 
 イベントログと shim の記録は「何がどの順で起きたか」を示し、core は「止まった後に、どんな状態になっているか」を示します。特に C.1 は、shim を入れていない bowline で、MVar の喪失（シナリオ 2 の結果）を直接示す証拠です。
 
-再表示：`python3 -I coreshow.py [buckets|caps|stacks|throwto|netlink]`（保存した解析結果から表示する。core をもう一度開く必要はない）。
+再表示：`python3 -I coreshow.py [run9|buckets|caps|stacks|throwto|netlink]`（保存した解析結果から表示する。core をもう一度開く必要はない）。
 
 core の解析のしかた：gdb の Python で、RTS の構造体（GHC 9.6.7 の `StgTSO`、`StgStack`、`StgMVar` などのオフセット）をたどり、すべての Haskell のスレッド（TSO）の待ちの理由、待っている MVar、スタック上の戻り先を読んだ。スタックの関数名は、戻り先のアドレスに近いシンボルから引いたもので、目安です（`core-analysis/tsodump.py`）。
+
+### C.0 run9-a1：worker も止まる形の停止（shim なし）
+
+ヒープの EventManager の表（`run9-a1/core-analysis/buckets.txt`）：
+
+| 表 | 空の bucket | その MVar を待っているスレッド |
+|---|---|---|
+| 0 | 16 | E（do53-res 54540、close の中） |
+| 1 | 16 | なし |
+| 2 | 16 | なし |
+| 3 | 16 | なし |
+
+止まったスレッド（`run9-a1/core-analysis/tsos.txt`）：
+
+| スレッド | 待ち | スタック（上が直近） |
+|---|---|---|
+| W（tid 114、`bw.worker  75`） | `BlockedOnMsgThrowTo`。`MessageThrowTo` の source は 114、target は 54538（`msgtarget.py`） | `throwTo` ← `WorkerStats` の `killThread` ← `SteppedWait.steppedWaitLoop` |
+| Q（54538） | `BlockedOnSTM` | STM の待ち ← async の `uninterruptibleCancel` ← `DNS.Do53.Resolve.raceAny` ← `resolve` ← `Norec.norec_` |
+| E（54540） | 表 0 の bucket 16 の MVar | `takeMVar` ← `GHC.Event.Thread`（`closeFdWith`。二重の mask の下）← `bracket` の後始末 ← `Do53Stub.tryDNS` |
+
+IO manager は 4 つとも動いていました。
 
 ### C.1 ヒープの EventManager の表：bucket 7 だけが空（run7-a2、shim なし。シナリオ 2〜4）
 
@@ -486,7 +625,7 @@ core の解析のしかた：gdb の Python で、RTS の構造体（GHC 9.6.7 �
 
 （`core-analysis/tsocap.py`、`tsocap.txt`）
 
-### C.4 Timeout が close の停止から抜けられない（run5、shim あり。シナリオ 3 の手順 4）
+### C.4 Timeout が close の停止から抜けられない（run5、shim あり。シナリオ 3 の補足）
 
 - `System.Timeout` のスレッド（tid 1314780）が `BlockedOnMsgThrowTo` のまま止まっている。
 - その `MessageThrowTo` を読むと、相手は Do53Stub の孫（tid 1314072）で、相手は `closeFdWith` の `takeMVar`（`uninterruptibleMask_` の中）で止まっている。
